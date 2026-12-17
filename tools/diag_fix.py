@@ -426,44 +426,251 @@ static int nwk_decrypt(const uint8_t *nwk, int len, uint8_t *out, int out_size)
     return -1;
 }
 
-/* A remote's commands must reach the lamps of its room: make those lamps (and
- * this board) members of whatever group the remote really sends to. */
-static void remote_group_seen(uint16_t remote, uint16_t group)
+/* IKEA remotes on firmware 2.3.014 send every button to group 0, whatever they
+ * are bound to, so a lamp cannot tell the remotes apart. The board reads each
+ * press and repeats it by unicast to the lamps of the room the remote controls;
+ * the lamps are kept out of group 0 (lamps_leave_group0). Zigbee lock held. */
+static int remote_forward(int room, uint16_t cl, const uint8_t *zcl, int zlen)
 {
-    static struct { uint16_t remote, group; } done[8];
-    static int ndone;
-    for (int i = 0; i < ndone; i++) {
-        if (done[i].remote == remote && done[i].group == group) {
-            return;
+    if (zlen < 3 || (zcl[0] & 0x03) != 0x01) {
+        return 0;
+    }
+    int hdr = (zcl[0] & 0x04) ? 5 : 3;        /* manufacturer code present */
+    if (zlen < hdr) {
+        return 0;
+    }
+    uint8_t cmd = zcl[hdr - 1];
+    const uint8_t *pl = zcl + hdr;
+    int n = zlen - hdr, sent = 0;
+    if (cl == ESP_ZB_ZCL_CLUSTER_ID_ON_OFF) {
+        uint8_t id = cmd == 0x40 ? 0x00 : (cmd == 0x41 || cmd == 0x42) ? 0x01 : cmd;
+        if (id > 0x02) {
+            return 0;
+        }
+        esp_zb_zcl_on_off_cmd_t c = {0};
+        c.on_off_cmd_id = id;
+        FOR_EACH_ROOM_LAMP(room, i) {
+            target_lamp(&c.zcl_basic_cmd, &c.address_mode, i);
+            esp_zb_zcl_on_off_cmd_req(&c);
+            sent++;
+        }
+    } else if (cl != ESP_ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL) {
+        return 0;
+    } else if ((cmd == 0x02 || cmd == 0x06) && n >= 4) {          /* step: dim button clicked */
+        esp_zb_zcl_level_step_cmd_t c = {0};
+        c.step_mode = pl[0];
+        c.step_size = pl[1];
+        c.transition_time = (uint16_t)(pl[2] | (pl[3] << 8));
+        FOR_EACH_ROOM_LAMP(room, i) {
+            target_lamp(&c.zcl_basic_cmd, &c.address_mode, i);
+            if (cmd == 0x06) {
+                esp_zb_zcl_level_step_with_onoff_cmd_req(&c);
+            } else {
+                esp_zb_zcl_level_step_cmd_req(&c);
+            }
+            sent++;
+        }
+    } else if ((cmd == 0x01 || cmd == 0x05) && n >= 2) {          /* move: dim button held */
+        esp_zb_zcl_level_move_cmd_t c = {0};
+        c.move_mode = pl[0];
+        c.rate = pl[1];
+        FOR_EACH_ROOM_LAMP(room, i) {
+            target_lamp(&c.zcl_basic_cmd, &c.address_mode, i);
+            if (cmd == 0x05) {
+                esp_zb_zcl_level_move_with_onoff_cmd_req(&c);
+            } else {
+                esp_zb_zcl_level_move_cmd_req(&c);
+            }
+            sent++;
+        }
+    } else if (cmd == 0x03 || cmd == 0x07) {                      /* stop: dim button released */
+        esp_zb_zcl_level_stop_cmd_t c = {0};
+        FOR_EACH_ROOM_LAMP(room, i) {
+            target_lamp(&c.zcl_basic_cmd, &c.address_mode, i);
+            esp_zb_zcl_level_stop_cmd_req(&c);
+            sent++;
+        }
+    } else if ((cmd == 0x00 || cmd == 0x04) && n >= 3) {          /* move to level */
+        esp_zb_zcl_move_to_level_cmd_t c = {0};
+        c.level = pl[0];
+        c.transition_time = (uint16_t)(pl[1] | (pl[2] << 8));
+        FOR_EACH_ROOM_LAMP(room, i) {
+            target_lamp(&c.zcl_basic_cmd, &c.address_mode, i);
+            if (cmd == 0x04) {
+                esp_zb_zcl_level_move_to_level_with_onoff_cmd_req(&c);
+            } else {
+                esp_zb_zcl_level_move_to_level_cmd_req(&c);
+            }
+            sent++;
         }
     }
-    if (ndone < 8) {
-        done[ndone].remote = remote;
-        done[ndone].group = group;
-        ndone++;
+    return sent;
+}
+
+/* One remote for every light: the arrows pick the room a remote controls
+ * (its own room until an arrow is pressed), and the chosen lamps blink. */
+static struct { uint16_t remote; uint8_t room; } s_remote_sel[4];
+
+static int remote_target(uint16_t remote, int home)
+{
+    for (int i = 0; i < 4; i++) {
+        if (s_remote_sel[i].remote == remote && s_remote_sel[i].room) {
+            return s_remote_sel[i].room;
+        }
     }
+    return home;
+}
+
+static void remote_target_set(uint16_t remote, int room)
+{
+    int slot = -1;
+    for (int i = 0; i < 4 && slot < 0; i++) {
+        if (s_remote_sel[i].remote == remote) {
+            slot = i;
+        }
+    }
+    for (int i = 0; i < 4 && slot < 0; i++) {
+        if (!s_remote_sel[i].remote) {
+            slot = i;
+        }
+    }
+    if (slot < 0) {
+        slot = 0;
+    }
+    s_remote_sel[slot].remote = remote;
+    s_remote_sel[slot].room = (uint8_t)room;
+}
+
+static bool room_has_lamp(int room)
+{
+    FOR_EACH_ROOM_LAMP(room, i) {
+        return true;
+    }
+    return false;
+}
+
+static int room_next(int room, int dir)
+{
+    for (int k = 1; k <= MAX_ROOM; k++) {
+        int r = ((room - 1 + dir * k) % MAX_ROOM + MAX_ROOM) % MAX_ROOM + 1;
+        if (room_has_lamp(r)) {
+            return r;
+        }
+    }
+    return room;
+}
+
+/* Zigbee lock held or Zigbee task. */
+static void room_blink(int room)
+{
+    FOR_EACH_ROOM_LAMP(room, i) {
+        esp_zb_zcl_identify_trigger_effect_cmd_t c = {0};
+        target_lamp(&c.zcl_basic_cmd, &c.address_mode, i);
+        c.effect_id = 0x00;                       /* blink: on/off once */
+        c.effect_variant = 0x00;
+        esp_zb_zcl_identify_trigger_effect_cmd_req(&c);
+    }
+}
+
+/* Zigbee task: a lamp without the blink effect identifies (blinks) for 2 s instead. */
+static void lamp_identify(uint16_t addr)
+{
+    esp_zb_zcl_identify_cmd_t c = {0};
+    c.zcl_basic_cmd.src_endpoint = APP_ENDPOINT;
+    c.zcl_basic_cmd.dst_endpoint = IKEA_ENDPOINT;
+    c.zcl_basic_cmd.dst_addr_u.addr_short = addr;
+    c.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    c.identify_time = 2;
+    esp_zb_zcl_identify_cmd_req(&c);
+}
+
+static void remote_press(uint16_t remote, uint16_t group, uint16_t cl, const uint8_t *zcl, int zlen)
+{
+    int hdr = (zlen >= 1 && (zcl[0] & 0x04)) ? 5 : 3;     /* manufacturer code present */
+    if (zlen < hdr || (zcl[0] & 0x03) != 0x01) {
+        return;
+    }
+    uint8_t cmd = zcl[hdr - 1];
+    unsigned arrow = zlen >= hdr + 2 ? (unsigned)(zcl[hdr] | (zcl[hdr + 1] << 8)) : 0;
+    char label[ROOM_NAME_LEN + 8];
     esp_zb_lock_acquire(portMAX_DELAY);
-    int room = 0, n = 0;
+    int idx = -1;
     for (int i = 0; i < s_device_count; i++) {
         if (s_devices[i].type == DEV_REMOTE && s_devices[i].short_addr == remote) {
-            room = s_devices[i].room;
+            idx = i;
         }
     }
-    if (room >= 1 && room <= MAX_ROOM) {
-        FOR_EACH_ROOM_LAMP(room, i) {
-            esp_zb_zcl_groups_add_group_cmd_t cmd = {0};
-            cmd.zcl_basic_cmd.src_endpoint = APP_ENDPOINT;
-            cmd.zcl_basic_cmd.dst_endpoint = IKEA_ENDPOINT;
-            cmd.zcl_basic_cmd.dst_addr_u.addr_short = s_devices[i].short_addr;
-            cmd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
-            cmd.group_id = group;
-            esp_zb_zcl_groups_add_group_cmd_req(&cmd);
+    int room = remote_target(remote, idx >= 0 ? s_devices[idx].room : 0), sent = 0;
+    int what = 0;                                 /* 0 nothing, 1 forwarded, 2 new lamp, 3 lamps act themselves */
+    if (room < 1 || room > MAX_ROOM) {
+        what = 0;
+    } else if (cl == ESP_ZB_ZCL_CLUSTER_ID_SCENES) {
+        /* IKEA arrows: 0x07 click, 0x08 hold; value 0x0101/0x0D01 left, 0x0100/0x0D00 right
+         * (value 2 comes with holding the middle button) */
+        if ((cmd == 0x07 || cmd == 0x08) && (arrow == 0x0100 || arrow == 0x0101 || arrow == 0x0D00 || arrow == 0x0D01)) {
+            room = room_next(room, (arrow & 1) ? -1 : 1);
+            remote_target_set(remote, room);
+            room_blink(room);
+            what = 2;
+        }
+    } else if (group >= 1 && group <= MAX_ROOM && room_has_lamp(group)) {
+        what = 3;                                 /* sent to a lamp group: those lamps act themselves */
+    } else {
+        sent = remote_forward(room, cl, zcl, zlen);
+        what = sent ? 1 : 0;
+    }
+    room_label(room, label, sizeof(label));
+    esp_zb_lock_release();
+    if (what == 2) {
+        event_log("Fjarrkontroll #%d styr nu: %s", idx, label);
+    } else if (what == 3) {
+        event_log("Fjarrkontroll #%d sander till grupp %u: lamporna i den gruppen reagerar sjalva", idx, group);
+    } else {
+        event_log("Fjarrkontroll #%d -> %s: kluster 0x%04x kmd 0x%02x, %d lampor", idx, label, cl, cmd, sent);
+    }
+}
+
+/* One press reaches the board up to three times (from the remote and relayed by each lamp). */
+static bool sniff_new_seq(uint16_t src, uint8_t seq)
+{
+    static struct { uint16_t src; uint8_t seq[4]; uint8_t pos; } seen[4];
+    int slot = -1, empty = -1;
+    for (int i = 0; i < 4; i++) {
+        if (seen[i].src == src) {
+            slot = i;
+        } else if (!seen[i].src && empty < 0) {
+            empty = i;
+        }
+    }
+    if (slot < 0) {
+        slot = empty >= 0 ? empty : 0;
+        seen[slot].src = src;
+        for (int k = 0; k < 4; k++) {
+            seen[slot].seq[k] = seq;
+        }
+        seen[slot].pos = 1;
+        return true;
+    }
+    for (int k = 0; k < 4; k++) {
+        if (seen[slot].seq[k] == seq) {
+            return false;
+        }
+    }
+    seen[slot].seq[seen[slot].pos++ % 4] = seq;
+    return true;
+}
+
+/* Zigbee task, once after start: a lamp in group 0 would follow every remote. */
+static void lamps_leave_group0(uint8_t unused)
+{
+    int n = 0;
+    for (int i = 0; i < s_device_count; i++) {
+        if (s_devices[i].type == DEV_LAMP) {
+            lamp_remove_from_group(&s_devices[i], 0);
             n++;
         }
-        esp_zb_aps_group_table_add_group(group, APP_ENDPOINT);
     }
-    esp_zb_lock_release();
-    event_log("Kumanda 0x%04hx sander till grupp %u: %d lampor i rum %d laggs i gruppen", remote, group, n, room);
+    event_log("%d lampor tas ur grupp 0 (fjarrkontrollernas gemensamma grupp); svar 'grup 0' = borttagen, 0x8b = var inte med", n);
 }
 
 static void sniff_aps(const uint8_t *nwk, int len, uint16_t remote)
@@ -492,8 +699,10 @@ static void sniff_aps(const uint8_t *nwk, int len, uint16_t remote)
     }
     event_log("RADIO-APS 0x%04hx %s %u kl 0x%04x prof 0x%04x ep %u nr %u: %s", remote,
               mode == 3 ? "-> grupp" : mode == 2 ? "-> broadcast ep" : "-> ep", dst, cl, prof, sep, nr, hx);
-    if (mode == 3 && prof == 0x0104 && (cl == 0x0006 || cl == 0x0008 || cl == 0x0005)) {
-        remote_group_seen(remote, (uint16_t)dst);
+    /* on/off and dimming only from group frames (an APS broadcast already reaches
+     * every lamp); the arrows from any frame, lamps ignore them */
+    if (prof == 0x0104 && ((mode == 3 && (cl == 0x0006 || cl == 0x0008)) || cl == 0x0005)) {
+        remote_press(remote, mode == 3 ? (uint16_t)dst : 0xffff, (uint16_t)cl, aps + p, alen - p);
     }
 }
 
@@ -526,7 +735,10 @@ static void sniff_print(const sniff_t *e)
     bool decrypt = false;
     unsigned nsrc = 0;
     if (type == 3 && q < lim) {
-        snprintf(what, sizeof(what), "mac-kmd 0x%02x%s", m[q], m[q] == 0x04 ? " (poll)" : "");
+        if (m[q] == 0x04) {
+            return;                               /* data request (poll): every second after a press */
+        }
+        snprintf(what, sizeof(what), "mac-kmd 0x%02x", m[q]);
     } else if (type == 1 && q + 8 <= lim) {
         unsigned nfc = m[q] | (m[q + 1] << 8);
         nsrc = m[q + 4] | (m[q + 5] << 8);
@@ -538,7 +750,13 @@ static void sniff_print(const sniff_t *e)
         snprintf(what, sizeof(what), "nwk %s 0x%04x -> 0x%04x radie %u seq %u mc %u fk %lu, %d byte",
                  (nfc & 3) == 0 ? "data" : "kmd", nsrc, (unsigned)(m[q + 2] | (m[q + 3] << 8)), m[q + 6], m[q + 7],
                  (nfc >> 8) & 1, ctr, lim - q);
-        decrypt = (nfc & 3) == 0 && nsrc == msrc;   /* straight from the remote, not a relayed copy */
+        bool from_remote = false;
+        for (int i = 0; i < 4; i++) {
+            if (s_sniff_watch[i] && s_sniff_watch[i] == nsrc) {
+                from_remote = true;
+            }
+        }
+        decrypt = (nfc & 3) == 0 && from_remote && sniff_new_seq((uint16_t)nsrc, m[q + 7]);
     } else {
         snprintf(what, sizeof(what), "typ %d", type);
     }
@@ -571,7 +789,7 @@ static void sniff_task(void *arg)
             lost = s_sniff_lost;
             ESP_LOGW(TAG, "RADIO %lu ramar tappade i loggen", (unsigned long)lost);
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 
@@ -619,6 +837,8 @@ z = swap(z, '''            radio_priority_apply();
             own_groups_join();
             sniff_key_load();
             sniff_start();
+            esp_zb_scheduler_alarm((esp_zb_callback_t)lamps_leave_group0, 0, 8000);
+            esp_zb_scheduler_alarm((esp_zb_callback_t)lamps_leave_group0, 0, 30000);
             esp_zb_scheduler_alarm((esp_zb_callback_t)nbr_dump_cb, 0, 60000);
             event_log("Zigbee agi hazir (kanal %d)", esp_zb_get_current_channel());''', "own_groups_boot")
 
@@ -662,6 +882,25 @@ z = swap(z, '''    int room = 0;
             room = s_devices[i].room;
         }
     }''', "arrows_room")
+
+# The arrows pick the lamp now (remote_press); the board's own arrow handling
+# (colour temperature) would act on the same press.
+z = swap(z, '''    if (ind.status != 0 || ind.cluster_id != ESP_ZB_ZCL_CLUSTER_ID_SCENES || ind.asdu_length < 3) {
+        return false;
+    }''', '''    if (src >= 0 && s_devices[src].type == DEV_REMOTE && ind.cluster_id == ESP_ZB_ZCL_CLUSTER_ID_SCENES) {
+        return true;                          /* arrows choose the lamp (remote_press) */
+    }
+    if (ind.status != 0 || ind.cluster_id != ESP_ZB_ZCL_CLUSTER_ID_SCENES || ind.asdu_length < 3) {
+        return false;
+    }''', "arrows_choose_lamp")
+
+# A lamp that rejects the blink effect identifies instead.
+z = swap(z, '''            event_log("Cihaz 0x%04hx komutu reddetti: kume 0x%04x komut 0x%02x durum 0x%02x",
+                      m->info.src_address.u.short_addr, m->info.cluster, m->resp_to_cmd, m->status_code);''', '''            event_log("Cihaz 0x%04hx komutu reddetti: kume 0x%04x komut 0x%02x durum 0x%02x",
+                      m->info.src_address.u.short_addr, m->info.cluster, m->resp_to_cmd, m->status_code);
+            if (m->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_IDENTIFY && m->resp_to_cmd == 0x40) {
+                lamp_identify(m->info.src_address.u.short_addr);
+            }''', "blink_fallback")
 
 open(Z, "w", encoding="utf-8", newline="\n").write(z)
 
