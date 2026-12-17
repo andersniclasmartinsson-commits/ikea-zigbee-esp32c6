@@ -297,7 +297,7 @@ SNIFF = r'''/* ---------- what the radio hears from the remotes ----------
  * ring and printed by a small task: a button press shows up here even if the
  * Zigbee stack drops it before the APS layer. */
 #define SNIFF_SLOTS 16
-#define SNIFF_LEN   48
+#define SNIFF_LEN   80
 typedef struct {
     uint8_t len;                 /* bytes copied, from the MAC header on */
     uint8_t phr;                 /* frame length from the radio (last 2 bytes: RSSI, LQI) */
@@ -362,6 +362,141 @@ void IRAM_ATTR __wrap_ieee802154_inner_receive_done(uint8_t *data, esp_ieee80215
     __real_ieee802154_inner_receive_done(data, frame_info);
 }
 
+/* The network key, to read what a remote sends (NWK frames are encrypted). */
+static uint8_t s_nwk_key[16];
+static volatile bool s_nwk_key_ok;
+
+static void sniff_key_load(void)          /* Zigbee task */
+{
+    s_nwk_key_ok = esp_zb_secur_primary_network_key_get(s_nwk_key) == ESP_OK;
+}
+
+/* Decrypt a secured NWK data frame (security level 5: AES-CCM, 4-byte MIC).
+ * Returns the length of the APS frame written to out, or -1. */
+static int nwk_decrypt(const uint8_t *nwk, int len, uint8_t *out, int out_size)
+{
+    if (!s_nwk_key_ok || len < 8) {
+        return -1;
+    }
+    unsigned nfc = nwk[0] | (nwk[1] << 8);
+    if (!((nfc >> 9) & 1)) {
+        return -1;
+    }
+    int r = 8 + ((nfc >> 11) & 1) * 8 + ((nfc >> 12) & 1) * 8 + ((nfc >> 8) & 1);
+    if ((nfc >> 10) & 1) {                    /* source route subframe */
+        if (r >= len) {
+            return -1;
+        }
+        r += 2 + 2 * nwk[r];
+    }
+    if (r + 5 > len) {
+        return -1;
+    }
+    uint8_t sc = nwk[r];
+    int ext = (sc >> 5) & 1, keyid = (sc >> 3) & 3;
+    int aux = 5 + (ext ? 8 : 0) + (keyid == 1 ? 1 : 0);
+    int plen = len - (r + aux) - 4;
+    uint8_t ad[64];
+    if (!ext || plen <= 0 || plen > out_size || r + aux > (int)sizeof(ad)) {
+        return -1;
+    }
+    memcpy(ad, nwk, r + aux);
+    ad[r] = (uint8_t)((sc & ~0x07) | 0x05);
+    uint8_t nonce[13];
+    memcpy(nonce, nwk + r + 5, 8);            /* source IEEE address */
+    memcpy(nonce + 8, nwk + r + 1, 4);        /* frame counter */
+    nonce[12] = ad[r];
+    for (int attempt = 0; attempt < 2; attempt++) {
+        uint8_t key[16];
+        for (int i = 0; i < 16; i++) {
+            key[i] = attempt ? s_nwk_key[15 - i] : s_nwk_key[i];
+        }
+        mbedtls_ccm_context ctx;
+        mbedtls_ccm_init(&ctx);
+        int rc = mbedtls_ccm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 128);
+        if (rc == 0) {
+            rc = mbedtls_ccm_auth_decrypt(&ctx, plen, nonce, 13, ad, r + aux, nwk + r + aux, out, nwk + len - 4, 4);
+        }
+        mbedtls_ccm_free(&ctx);
+        memset(key, 0, sizeof(key));
+        if (rc == 0) {
+            return plen;
+        }
+    }
+    return -1;
+}
+
+/* A remote's commands must reach the lamps of its room: make those lamps (and
+ * this board) members of whatever group the remote really sends to. */
+static void remote_group_seen(uint16_t remote, uint16_t group)
+{
+    static struct { uint16_t remote, group; } done[8];
+    static int ndone;
+    for (int i = 0; i < ndone; i++) {
+        if (done[i].remote == remote && done[i].group == group) {
+            return;
+        }
+    }
+    if (ndone < 8) {
+        done[ndone].remote = remote;
+        done[ndone].group = group;
+        ndone++;
+    }
+    esp_zb_lock_acquire(portMAX_DELAY);
+    int room = 0, n = 0;
+    for (int i = 0; i < s_device_count; i++) {
+        if (s_devices[i].type == DEV_REMOTE && s_devices[i].short_addr == remote) {
+            room = s_devices[i].room;
+        }
+    }
+    if (room >= 1 && room <= MAX_ROOM) {
+        FOR_EACH_ROOM_LAMP(room, i) {
+            esp_zb_zcl_groups_add_group_cmd_t cmd = {0};
+            cmd.zcl_basic_cmd.src_endpoint = APP_ENDPOINT;
+            cmd.zcl_basic_cmd.dst_endpoint = IKEA_ENDPOINT;
+            cmd.zcl_basic_cmd.dst_addr_u.addr_short = s_devices[i].short_addr;
+            cmd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+            cmd.group_id = group;
+            esp_zb_zcl_groups_add_group_cmd_req(&cmd);
+            n++;
+        }
+        esp_zb_aps_group_table_add_group(group, APP_ENDPOINT);
+    }
+    esp_zb_lock_release();
+    event_log("Kumanda 0x%04hx sander till grupp %u: %d lampor i rum %d laggs i gruppen", remote, group, n, room);
+}
+
+static void sniff_aps(const uint8_t *nwk, int len, uint16_t remote)
+{
+    uint8_t aps[96];
+    int alen = nwk_decrypt(nwk, len, aps, sizeof(aps));
+    if (alen < 0) {
+        ESP_LOGW(TAG, "RADIO-APS: kunde inte dekrypteras");
+        return;
+    }
+    if (alen < 8 || (aps[0] & 3) != 0) {
+        ESP_LOGI(TAG, "RADIO-APS: ramtyp %d, %d byte", aps[0] & 3, alen);
+        return;
+    }
+    int mode = (aps[0] >> 2) & 3, p = mode == 3 ? 3 : 2;
+    unsigned dst = mode == 3 ? (unsigned)(aps[1] | (aps[2] << 8)) : aps[1];
+    if (p + 6 > alen) {
+        return;
+    }
+    unsigned cl = aps[p] | (aps[p + 1] << 8), prof = aps[p + 2] | (aps[p + 3] << 8);
+    unsigned sep = aps[p + 4], nr = aps[p + 5];
+    p += 6;
+    char hx[3 * 12 + 1] = "";
+    for (int i = p, k = 0; i < alen && k < 12; i++, k++) {
+        snprintf(hx + 3 * k, 4, "%02x ", aps[i]);
+    }
+    event_log("RADIO-APS 0x%04hx %s %u kl 0x%04x prof 0x%04x ep %u nr %u: %s", remote,
+              mode == 3 ? "-> grupp" : mode == 2 ? "-> broadcast ep" : "-> ep", dst, cl, prof, sep, nr, hx);
+    if (mode == 3 && prof == 0x0104 && (cl == 0x0006 || cl == 0x0008 || cl == 0x0005)) {
+        remote_group_seen(remote, (uint16_t)dst);
+    }
+}
+
 static void sniff_print(const sniff_t *e)
 {
     const uint8_t *m = e->b;
@@ -388,23 +523,30 @@ static void sniff_print(const sniff_t *e)
         q += smode == 3 ? 8 : 2;
     }
     char what[100] = "";
+    bool decrypt = false;
+    unsigned nsrc = 0;
     if (type == 3 && q < lim) {
         snprintf(what, sizeof(what), "mac-kmd 0x%02x%s", m[q], m[q] == 0x04 ? " (poll)" : "");
     } else if (type == 1 && q + 8 <= lim) {
         unsigned nfc = m[q] | (m[q + 1] << 8);
+        nsrc = m[q + 4] | (m[q + 5] << 8);
         int r = q + 8 + ((nfc >> 11) & 1) * 8 + ((nfc >> 12) & 1) * 8 + ((nfc >> 8) & 1);
         unsigned long ctr = 0;
         if (((nfc >> 9) & 1) && r + 5 <= n) {
             ctr = m[r + 1] | (m[r + 2] << 8) | ((unsigned long)m[r + 3] << 16) | ((unsigned long)m[r + 4] << 24);
         }
         snprintf(what, sizeof(what), "nwk %s 0x%04x -> 0x%04x radie %u seq %u mc %u fk %lu, %d byte",
-                 (nfc & 3) == 0 ? "data" : "kmd", (unsigned)(m[q + 4] | (m[q + 5] << 8)),
-                 (unsigned)(m[q + 2] | (m[q + 3] << 8)), m[q + 6], m[q + 7], (nfc >> 8) & 1, ctr, lim - q);
+                 (nfc & 3) == 0 ? "data" : "kmd", nsrc, (unsigned)(m[q + 2] | (m[q + 3] << 8)), m[q + 6], m[q + 7],
+                 (nfc >> 8) & 1, ctr, lim - q);
+        decrypt = (nfc & 3) == 0 && nsrc == msrc;   /* straight from the remote, not a relayed copy */
     } else {
         snprintf(what, sizeof(what), "typ %d", type);
     }
     ESP_LOGI(TAG, "RADIO %s0x%04x -> 0x%04x mac-seq %u rssi %d lqi %u ack %d: %s", smode == 3 ? "ext " : "", msrc,
              mdst, m[2], e->rssi, e->lqi, (fc >> 5) & 1, what);
+    if (decrypt) {
+        sniff_aps(m + q, lim - q, (uint16_t)nsrc);
+    }
 }
 
 static void sniff_task(void *arg)
@@ -438,7 +580,7 @@ static void sniff_start(void)
     static bool started;
     if (!started) {
         started = true;
-        xTaskCreate(sniff_task, "sniff", 4096, NULL, 2, NULL);
+        xTaskCreate(sniff_task, "sniff", 6144, NULL, 2, NULL);
     }
 }
 
@@ -447,7 +589,8 @@ z = swap(z, '''#include "aps/esp_zigbee_aps.h"''', '''#include "aps/esp_zigbee_a
 #include "nwk/esp_zigbee_nwk.h"
 #include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"''', "nwk_include")
+#include "freertos/task.h"
+#include "mbedtls/ccm.h"''', "nwk_include")
 z = swap(z, '''static void remote_unbind_group(const device_t *dev, uint8_t room)
 {''', RELAY + SNIFF + '''static void remote_unbind_group(const device_t *dev, uint8_t room)
 {''', "relay_helpers")
@@ -474,6 +617,7 @@ z = swap(z, '''    s_rb_per_lamp = false;   /* IKEA remotes send to their room's
 z = swap(z, '''            radio_priority_apply();
             event_log("Zigbee agi hazir (kanal %d)", esp_zb_get_current_channel());''', '''            radio_priority_apply();
             own_groups_join();
+            sniff_key_load();
             sniff_start();
             esp_zb_scheduler_alarm((esp_zb_callback_t)nbr_dump_cb, 0, 60000);
             event_log("Zigbee agi hazir (kanal %d)", esp_zb_get_current_channel());''', "own_groups_boot")
@@ -502,11 +646,30 @@ z = swap(z, '''        for (esp_zb_zcl_read_attr_resp_variable_t *v = m->variabl
             }
             if (v->status == ESP_ZB_ZCL_STATUS_SUCCESS) {''', "basic_attr_log")
 
+# Arrows: the remote's room, whatever group the remote sends to.
+z = swap(z, '''    int room = 0;
+    if (ind.dst_addr_mode == 0x01) {          /* group frame: the group is the room */
+        room = ind.dst_short_addr;
+    } else {                                  /* bound to this board: the remote's room */
+        for (int i = 0; i < s_device_count; i++) {
+            if (s_devices[i].short_addr == ind.src_short_addr) {
+                room = s_devices[i].room;
+            }
+        }
+    }''', '''    int room = 0;
+    for (int i = 0; i < s_device_count; i++) {   /* the remote's room, whatever group it sends to */
+        if (s_devices[i].short_addr == ind.src_short_addr) {
+            room = s_devices[i].room;
+        }
+    }''', "arrows_room")
+
 open(Z, "w", encoding="utf-8", newline="\n").write(z)
 
-# Route the radio driver's receive callback through the sniffer above.
+# Route the radio driver's receive callback through the sniffer above, and
+# link mbedtls for reading the remote's encrypted frames.
 C = "main/CMakeLists.txt"
 c = open(C, encoding="utf-8").read()
+c = swap(c, "json lwip ieee802154", "json lwip ieee802154 mbedtls", "cmake_mbedtls")
 if "--wrap=ieee802154_inner_receive_done" not in c:
     c += '\ntarget_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=ieee802154_inner_receive_done")\n'
 open(C, "w", encoding="utf-8", newline="\n").write(c)
