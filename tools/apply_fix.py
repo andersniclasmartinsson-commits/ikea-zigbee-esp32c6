@@ -39,17 +39,50 @@ z = swap(z, '''    return -1;
  * TRADFRI LED driver drop off the network every couple of minutes.
  * Zigbee therefore gets a higher priority, and room commands are sent to each
  * lamp of the room as acknowledged unicast instead of one group broadcast. */
+static int prio_level(int v)
+{
+    switch (v) {
+    case 0:  return IEEE802154_IDLE;
+    case 1:  return IEEE802154_LOW;
+    case 2:  return IEEE802154_MIDDLE;
+    default: return IEEE802154_HIGH;
+    }
+}
+
+/* TX and RX share one level and a coordinator listens almost all the time,
+ * so "high" there starves WiFi completely. Levels: 0 idle .. 3 high.
+ * IDF default is txrx 1, txrx_at 2; ours is one step above, and the console
+ * command "coex" changes it at run time (kept in NVS). */
 static void radio_priority_apply(void)
 {
 #if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+    uint8_t txrx = 2, txrx_at = 3;
+    nvs_handle_t h;
+    if (nvs_open("ikea", NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "coex_txrx", &txrx);
+        nvs_get_u8(h, "coex_at", &txrx_at);
+        nvs_close(h);
+    }
     esp_ieee802154_coex_config_t cfg = {
-        .idle    = IEEE802154_LOW,
-        .txrx    = IEEE802154_HIGH,
-        .txrx_at = IEEE802154_HIGH,
+        .idle    = IEEE802154_IDLE,
+        .txrx    = prio_level(txrx),
+        .txrx_at = prio_level(txrx_at),
     };
     esp_ieee802154_set_coex_config(cfg);
-    ESP_LOGI(TAG, "802.15.4 coex priority raised");
+    ESP_LOGI(TAG, "802.15.4 coex txrx=%u txrx_at=%u", txrx, txrx_at);
 #endif
+}
+
+void zb_coex_set(int txrx, int txrx_at)
+{
+    nvs_handle_t h;
+    if (nvs_open("ikea", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "coex_txrx", (uint8_t)txrx);
+        nvs_set_u8(h, "coex_at", (uint8_t)txrx_at);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    radio_priority_apply();
 }
 
 #define FOR_EACH_ROOM_LAMP(rm_, i)                     \\
@@ -167,6 +200,29 @@ z = swap(z, '''        if (err == ESP_OK) {
             event_log("Yeni Zigbee agi kuruldu (kanal %d)", esp_zb_get_current_channel());''', "formed")
 
 open(Z, "w", encoding="utf-8", newline="\n").write(z)
+
+K = "main/console.c"
+k = open(K, encoding="utf-8").read()
+
+k = swap(k, '''static int cmd_netreset(int argc, char **argv)''', '''void zb_coex_set(int txrx, int txrx_at);
+
+static int cmd_coex(int argc, char **argv)
+{
+    if (argc < 3) {
+        printf("coex <txrx 0-3> <txrx_at 0-3>  (0 idle, 1 low, 2 middle, 3 high; IDF default 1 2)\\n");
+        return 1;
+    }
+    zb_coex_set(atoi(argv[1]), atoi(argv[2]));
+    printf("ok\\n");
+    return 0;
+}
+
+static int cmd_netreset(int argc, char **argv)''', "cmd_coex")
+
+k = swap(k, '''        { .command = "netreset",''', '''        { .command = "coex",     .help = "coex <txrx 0-3> <txrx_at 0-3>",          .func = cmd_coex },
+        { .command = "netreset",''', "register")
+
+open(K, "w", encoding="utf-8", newline="\n").write(k)
 
 c = open(C, encoding="utf-8").read()
 c = swap(c, "esp_http_server esp_timer json lwip", "esp_http_server esp_timer json lwip ieee802154", "cmake")
