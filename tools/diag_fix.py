@@ -57,5 +57,11 @@ static esp_err_t zb_action_handler(''', "diag_send_fn")
 z = swap(z, '''    esp_zb_core_action_handler_register(zb_action_handler);''', '''    esp_zb_core_action_handler_register(zb_action_handler);
     esp_zb_zcl_command_send_status_handler_register(zb_send_status);''', "diag_send_reg")
 
+z = swap(z, '''    esp_zb_init(&zb_cfg);''', '''    esp_zb_init(&zb_cfg);
+    /* TRADFRI LED drivers never finish the Zigbee 3.0 trust center link key
+     * exchange (DEVICE_AUTHORIZED type 1 status 1 = timeout) and were removed
+     * from the network 15 s after every join. Let them stay. */
+    esp_zb_secur_link_key_exchange_required_set(false);''', "tclk")
+
 open(Z, "w", encoding="utf-8", newline="\n").write(z)
 print("diagnostics applied")
