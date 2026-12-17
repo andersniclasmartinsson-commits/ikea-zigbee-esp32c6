@@ -1,0 +1,50 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build firmware
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          python tools/apply_fix.py
+          grep -n "radio_priority_apply\|FOR_EACH_ROOM_LAMP" main/zigbee.c | head -n 20
+          idf.py build
+          cd build
+          python -m esptool --chip esp32c6 merge_bin -o ikea-zigbee-full.bin @flash_args
+          cp ikea_zigbee.bin ikea-zigbee-update.bin
+          sha256sum ikea-zigbee-update.bin ikea-zigbee-full.bin > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: |
+            build/ikea-zigbee-update.bin
+            build/ikea-zigbee-full.bin
+            build/SHA256SUMS.txt
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" \
+            ikea-zigbee-update.bin ikea-zigbee-full.bin SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --title "Build ${{ github.run_number }}" \
+            --notes "Built from ${{ github.sha }}"
