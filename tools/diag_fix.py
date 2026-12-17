@@ -230,6 +230,59 @@ static void nbr_dump_cb(uint8_t unused)
     esp_zb_scheduler_alarm((esp_zb_callback_t)nbr_dump_cb, 0, 120000);
 }
 
+/* What the remote holds after binding, and which firmware it runs: IKEA
+ * remotes bind differently per firmware (one group only, or devices only). */
+static void bind_table_cb(const esp_zb_zdo_binding_table_info_t *t, void *user_ctx)
+{
+    event_log("DIAG bindningar: status 0x%02x, %u st", t->status, t->total);
+    for (const esp_zb_zdo_binding_table_record_t *r = t->record; r; r = r->next) {
+        if (r->dst_addr_mode == ESP_ZB_ZDO_BIND_DST_ADDR_MODE_16_BIT_GROUP) {
+            event_log("DIAG  kluster 0x%04x -> grupp %u", r->cluster_id, r->dst_address.addr_short);
+        } else {
+            event_log("DIAG  kluster 0x%04x -> enhet ..%02x%02x ep %u", r->cluster_id,
+                      r->dst_address.addr_long[1], r->dst_address.addr_long[0], r->dst_endp);
+        }
+    }
+}
+
+static void remote_inspect_cb(uint8_t idx)
+{
+    if (idx >= s_device_count) {
+        return;
+    }
+    const device_t *dev = &s_devices[idx];
+    esp_zb_zdo_mgmt_bind_param_t req = { .start_index = 0, .dst_addr = dev->short_addr };
+    esp_zb_zdo_binding_table_req(&req, bind_table_cb, NULL);
+    static uint16_t attrs[] = { 0x4000, 0x0006, 0x0005 };   /* SW build, date code, model */
+    esp_zb_zcl_read_attr_cmd_t rd = {0};
+    rd.zcl_basic_cmd.src_endpoint = APP_ENDPOINT;
+    rd.zcl_basic_cmd.dst_endpoint = IKEA_ENDPOINT;
+    rd.zcl_basic_cmd.dst_addr_u.addr_short = dev->short_addr;
+    rd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    rd.clusterID = ESP_ZB_ZCL_CLUSTER_ID_BASIC;
+    rd.attr_number = 3;
+    rd.attr_field = attrs;
+    esp_zb_zcl_read_attr_cmd_req(&rd);
+}
+
+/* A device binding next to the group binding leaves IKEA remotes silent. */
+static void remote_unbind_me(const device_t *dev)
+{
+    static const uint16_t clusters[] = { ESP_ZB_ZCL_CLUSTER_ID_ON_OFF, ESP_ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL,
+                                         ESP_ZB_ZCL_CLUSTER_ID_SCENES };
+    for (size_t i = 0; i < sizeof(clusters) / sizeof(clusters[0]); i++) {
+        esp_zb_zdo_bind_req_param_t req = {0};
+        memcpy(req.src_address, dev->ieee, sizeof(esp_zb_ieee_addr_t));
+        req.src_endp = IKEA_ENDPOINT;
+        req.cluster_id = clusters[i];
+        req.dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
+        esp_zb_get_long_address(req.dst_address_u.addr_long);
+        req.dst_endp = APP_ENDPOINT;
+        req.req_dst_addr = dev->short_addr;
+        esp_zb_zdo_device_unbind_req(&req, NULL, NULL);
+    }
+}
+
 '''
 z = swap(z, '''#include "aps/esp_zigbee_aps.h"''', '''#include "aps/esp_zigbee_aps.h"
 #include "nwk/esp_zigbee_nwk.h"''', "nwk_include")
@@ -260,6 +313,30 @@ z = swap(z, '''            radio_priority_apply();
             own_groups_join();
             esp_zb_scheduler_alarm((esp_zb_callback_t)nbr_dump_cb, 0, 60000);
             event_log("Zigbee agi hazir (kanal %d)", esp_zb_get_current_channel());''', "own_groups_boot")
+
+# IKEA remotes bind to one group only: the arrows go to the room's group as
+# well (the board hears them there) instead of a device binding to the board.
+z = swap(z, '''    if (!s_rb_arrows_ok) {
+        esp_zb_ieee_addr_t me;
+        esp_zb_get_long_address(me);
+        bind_req(dev, ESP_ZB_ZCL_CLUSTER_ID_SCENES, APP_ENDPOINT, me, arrows_bind_cb, 0);
+    }''', '''    if (!s_rb_arrows_ok) {
+        bind_req(dev, ESP_ZB_ZCL_CLUSTER_ID_SCENES, room, NULL, arrows_bind_cb, 0);
+    }''', "arrows_to_group")
+z = swap(z, '''        event_log("Kumanda #%d hazir", s_rb_idx);
+        s_rb_idx = -1;''', '''        event_log("Kumanda #%d hazir", s_rb_idx);
+        remote_unbind_me(&s_devices[s_rb_idx]);
+        esp_zb_scheduler_alarm((esp_zb_callback_t)remote_inspect_cb, (uint8_t)s_rb_idx, 1500);
+        s_rb_idx = -1;''', "inspect_when_ready")
+z = swap(z, '''        for (esp_zb_zcl_read_attr_resp_variable_t *v = m->variables; v; v = v->next) {
+            if (v->status == ESP_ZB_ZCL_STATUS_SUCCESS) {''', '''        for (esp_zb_zcl_read_attr_resp_variable_t *v = m->variables; v; v = v->next) {
+            if (v->status == ESP_ZB_ZCL_STATUS_SUCCESS && m->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_BASIC
+                && v->attribute.data.value && v->attribute.data.type == ESP_ZB_ZCL_ATTR_TYPE_CHAR_STRING) {
+                const uint8_t *sv = v->attribute.data.value;
+                event_log("DIAG 0x%04hx attr 0x%04x: %.*s", m->info.src_address.u.short_addr, v->attribute.id,
+                          sv[0] > 40 ? 40 : sv[0], (const char *)sv + 1);
+            }
+            if (v->status == ESP_ZB_ZCL_STATUS_SUCCESS) {''', "basic_attr_log")
 
 open(Z, "w", encoding="utf-8", newline="\n").write(z)
 print("diagnostics applied")
