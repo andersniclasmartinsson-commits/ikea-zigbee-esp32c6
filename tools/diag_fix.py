@@ -98,6 +98,10 @@ static void own_groups_join(void)
     }
 }
 
+/* Off: a lamp that also hears the remote acts twice (explicit repeat, then its
+ * own toggle) and ends where it started. Lamps act on the remote themselves. */
+static bool s_relay_enabled = false;
+
 static int64_t s_relay_us[MAX_ROOM + 1];      /* last repeated command, esp_timer us */
 static int8_t  s_relay_on[MAX_ROOM + 1];
 static int16_t s_relay_level[MAX_ROOM + 1];
@@ -284,10 +288,168 @@ static void remote_unbind_me(const device_t *dev)
 }
 
 '''
+
+# Radio-level view: what a remote really transmits, even if the stack drops it.
+SNIFF = r'''/* ---------- what the radio hears from the remotes ----------
+ * Every 802.15.4 frame the radio driver passes up goes through here first
+ * (linker --wrap, interrupt context). Frames from remotes (by MAC or NWK
+ * source) and from 64-bit sources such as joining devices are copied to a
+ * ring and printed by a small task: a button press shows up here even if the
+ * Zigbee stack drops it before the APS layer. */
+#define SNIFF_SLOTS 16
+#define SNIFF_LEN   48
+typedef struct {
+    uint8_t len;                 /* bytes copied, from the MAC header on */
+    uint8_t phr;                 /* frame length from the radio (last 2 bytes: RSSI, LQI) */
+    int8_t  rssi;
+    uint8_t lqi;
+    uint8_t b[SNIFF_LEN];
+} sniff_t;
+static sniff_t s_sniff[SNIFF_SLOTS];
+static volatile uint32_t s_sniff_head, s_sniff_tail, s_sniff_lost;
+static volatile uint16_t s_sniff_watch[4];
+
+void __real_ieee802154_inner_receive_done(uint8_t *data, esp_ieee802154_frame_info_t *frame_info);
+void __wrap_ieee802154_inner_receive_done(uint8_t *data, esp_ieee802154_frame_info_t *frame_info);
+
+void IRAM_ATTR __wrap_ieee802154_inner_receive_done(uint8_t *data, esp_ieee802154_frame_info_t *frame_info)
+{
+    uint8_t n = data[0] & 0x7f;
+    const uint8_t *m = data + 1;
+    if (n >= 5) {
+        uint16_t fc = m[0] | (m[1] << 8);
+        int dmode = (fc >> 10) & 3, smode = (fc >> 14) & 3;
+        int q = 3;
+        if (dmode) {
+            q += 2 + (dmode == 3 ? 8 : 2);
+        }
+        bool keep = false;
+        uint16_t src = 0;
+        if (smode) {
+            if (!(fc & 0x40)) {
+                q += 2;
+            }
+            if (smode == 2 && q + 2 <= n) {
+                src = m[q] | (m[q + 1] << 8);
+            }
+            q += smode == 3 ? 8 : 2;
+            keep = smode == 3;
+        }
+        uint16_t nsrc = ((fc & 7) == 1 && q + 6 <= n) ? (uint16_t)(m[q + 4] | (m[q + 5] << 8)) : 0;
+        for (int i = 0; i < 4; i++) {
+            uint16_t w = s_sniff_watch[i];
+            if (w && (w == src || w == nsrc)) {
+                keep = true;
+            }
+        }
+        uint32_t h = s_sniff_head;
+        if (keep && h - s_sniff_tail >= SNIFF_SLOTS) {
+            s_sniff_lost++;
+        } else if (keep) {
+            sniff_t *e = &s_sniff[h % SNIFF_SLOTS];
+            uint8_t c = n > SNIFF_LEN ? SNIFF_LEN : n;
+            for (int i = 0; i < c; i++) {
+                e->b[i] = m[i];
+            }
+            e->len = c;
+            e->phr = n;
+            e->rssi = frame_info->rssi;
+            e->lqi = frame_info->lqi;
+            __asm__ __volatile__("" ::: "memory");
+            s_sniff_head = h + 1;
+        }
+    }
+    __real_ieee802154_inner_receive_done(data, frame_info);
+}
+
+static void sniff_print(const sniff_t *e)
+{
+    const uint8_t *m = e->b;
+    int n = e->len;
+    int lim = e->phr - 2 < n ? e->phr - 2 : n;
+    uint16_t fc = m[0] | (m[1] << 8);
+    int type = fc & 7, dmode = (fc >> 10) & 3, smode = (fc >> 14) & 3;
+    unsigned mdst = 0xffff, msrc = 0xffff;
+    int q = 3;
+    if (dmode) {
+        q += 2;
+        if (dmode == 2 && q + 2 <= n) {
+            mdst = m[q] | (m[q + 1] << 8);
+        }
+        q += dmode == 3 ? 8 : 2;
+    }
+    if (smode) {
+        if (!(fc & 0x40)) {
+            q += 2;
+        }
+        if (smode == 2 && q + 2 <= n) {
+            msrc = m[q] | (m[q + 1] << 8);
+        }
+        q += smode == 3 ? 8 : 2;
+    }
+    char what[100] = "";
+    if (type == 3 && q < lim) {
+        snprintf(what, sizeof(what), "mac-kmd 0x%02x%s", m[q], m[q] == 0x04 ? " (poll)" : "");
+    } else if (type == 1 && q + 8 <= lim) {
+        unsigned nfc = m[q] | (m[q + 1] << 8);
+        int r = q + 8 + ((nfc >> 11) & 1) * 8 + ((nfc >> 12) & 1) * 8 + ((nfc >> 8) & 1);
+        unsigned long ctr = 0;
+        if (((nfc >> 9) & 1) && r + 5 <= n) {
+            ctr = m[r + 1] | (m[r + 2] << 8) | ((unsigned long)m[r + 3] << 16) | ((unsigned long)m[r + 4] << 24);
+        }
+        snprintf(what, sizeof(what), "nwk %s 0x%04x -> 0x%04x radie %u seq %u mc %u fk %lu, %d byte",
+                 (nfc & 3) == 0 ? "data" : "kmd", (unsigned)(m[q + 4] | (m[q + 5] << 8)),
+                 (unsigned)(m[q + 2] | (m[q + 3] << 8)), m[q + 6], m[q + 7], (nfc >> 8) & 1, ctr, lim - q);
+    } else {
+        snprintf(what, sizeof(what), "typ %d", type);
+    }
+    ESP_LOGI(TAG, "RADIO %s0x%04x -> 0x%04x mac-seq %u rssi %d lqi %u ack %d: %s", smode == 3 ? "ext " : "", msrc,
+             mdst, m[2], e->rssi, e->lqi, (fc >> 5) & 1, what);
+}
+
+static void sniff_task(void *arg)
+{
+    uint32_t lost = 0;
+    for (;;) {
+        uint16_t watch[4] = { 0 };
+        int w = 0;
+        for (int i = 0; i < s_device_count && w < 4; i++) {
+            if (s_devices[i].type == DEV_REMOTE) {
+                watch[w++] = s_devices[i].short_addr;
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            s_sniff_watch[i] = watch[i];
+        }
+        while (s_sniff_tail != s_sniff_head) {
+            sniff_print(&s_sniff[s_sniff_tail % SNIFF_SLOTS]);
+            s_sniff_tail = s_sniff_tail + 1;
+        }
+        if (s_sniff_lost != lost) {
+            lost = s_sniff_lost;
+            ESP_LOGW(TAG, "RADIO %lu ramar tappade i loggen", (unsigned long)lost);
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+static void sniff_start(void)
+{
+    static bool started;
+    if (!started) {
+        started = true;
+        xTaskCreate(sniff_task, "sniff", 4096, NULL, 2, NULL);
+    }
+}
+
+'''
 z = swap(z, '''#include "aps/esp_zigbee_aps.h"''', '''#include "aps/esp_zigbee_aps.h"
-#include "nwk/esp_zigbee_nwk.h"''', "nwk_include")
+#include "nwk/esp_zigbee_nwk.h"
+#include "esp_attr.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"''', "nwk_include")
 z = swap(z, '''static void remote_unbind_group(const device_t *dev, uint8_t room)
-{''', RELAY + '''static void remote_unbind_group(const device_t *dev, uint8_t room)
+{''', RELAY + SNIFF + '''static void remote_unbind_group(const device_t *dev, uint8_t room)
 {''', "relay_helpers")
 z = swap(z, '''    ESP_LOGD(TAG, "APS ind: st %d from 0x%04hx ep %d -> mode %d addr 0x%04hx ep %d cluster 0x%04x len %lu: %s",
              ind.status, ind.src_short_addr, ind.src_endpoint, ind.dst_addr_mode, ind.dst_short_addr,
@@ -298,10 +460,11 @@ z = swap(z, '''    ESP_LOGD(TAG, "APS ind: st %d from 0x%04hx ep %d -> mode %d a
         }
     }
     if (src < 0 || s_devices[src].type != DEV_LAMP) {
-        event_log("DIAG aps 0x%04hx p%04x -> %s0x%04hx kl 0x%04x lqi %d: %.24s", ind.src_short_addr, ind.profile_id,
-                  ind.dst_addr_mode == 0x01 ? "grupp " : "", ind.dst_short_addr, ind.cluster_id, ind.lqi, hex);
+        event_log("DIAG aps 0x%04hx p%04x -> %s0x%04hx m%u ep%u s%u kl 0x%04x lqi %d: %.24s", ind.src_short_addr,
+                  ind.profile_id, ind.dst_addr_mode == 0x01 ? "grupp " : "", ind.dst_short_addr, ind.dst_addr_mode,
+                  ind.dst_endpoint, ind.security_status, ind.cluster_id, ind.lqi, hex);
     }
-    if (src >= 0 && s_devices[src].type == DEV_REMOTE && ind.status == 0 && ind.profile_id != 0
+    if (s_relay_enabled && src >= 0 && s_devices[src].type == DEV_REMOTE && ind.status == 0 && ind.profile_id != 0
         && remote_relay(&ind, s_devices[src].room)) {
         return true;
     }''', "aps_log_relay")
@@ -311,6 +474,7 @@ z = swap(z, '''    s_rb_per_lamp = false;   /* IKEA remotes send to their room's
 z = swap(z, '''            radio_priority_apply();
             event_log("Zigbee agi hazir (kanal %d)", esp_zb_get_current_channel());''', '''            radio_priority_apply();
             own_groups_join();
+            sniff_start();
             esp_zb_scheduler_alarm((esp_zb_callback_t)nbr_dump_cb, 0, 60000);
             event_log("Zigbee agi hazir (kanal %d)", esp_zb_get_current_channel());''', "own_groups_boot")
 
@@ -339,4 +503,11 @@ z = swap(z, '''        for (esp_zb_zcl_read_attr_resp_variable_t *v = m->variabl
             if (v->status == ESP_ZB_ZCL_STATUS_SUCCESS) {''', "basic_attr_log")
 
 open(Z, "w", encoding="utf-8", newline="\n").write(z)
+
+# Route the radio driver's receive callback through the sniffer above.
+C = "main/CMakeLists.txt"
+c = open(C, encoding="utf-8").read()
+if "--wrap=ieee802154_inner_receive_done" not in c:
+    c += '\ntarget_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=ieee802154_inner_receive_done")\n'
+open(C, "w", encoding="utf-8", newline="\n").write(c)
 print("diagnostics applied")
