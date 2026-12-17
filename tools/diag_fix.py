@@ -63,5 +63,15 @@ z = swap(z, '''    esp_zb_init(&zb_cfg);''', '''    esp_zb_init(&zb_cfg);
      * from the network 15 s after every join. Let them stay. */
     esp_zb_secur_link_key_exchange_required_set(false);''', "tclk")
 
+# Remotes: back to the original group binding. Group frames do arrive once
+# the drivers stay in the network, and IKEA remotes only work bound to a group.
+z = swap(z, '''    s_rb_per_lamp = true;    /* bind straight to the lamps: acknowledged unicast instead of a group broadcast */''',
+         '''    s_rb_per_lamp = false;   /* IKEA remotes send to their room's group */''', "group_bind")
+z = swap(z, '''            remote_unbind_group(dev, room);   /* group frames get lost, see radio_priority_apply() */
+''', '', "no_unbind")
+
+# Default radio levels that keep WiFi working (2 or 3 for txrx starves it).
+z = swap(z, '''    uint8_t txrx = 2, txrx_at = 3;''', '''    uint8_t txrx = 1, txrx_at = 3;''', "coex_default")
+
 open(Z, "w", encoding="utf-8", newline="\n").write(z)
 print("diagnostics applied")
