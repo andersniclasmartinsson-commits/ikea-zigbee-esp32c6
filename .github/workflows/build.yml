@@ -15,6 +15,7 @@ jobs:
         run: |
           . "$IDF_PATH/export.sh"
           python tools/apply_fix.py
+          python tools/diag_fix.py
           grep -n "radio_priority_apply\|FOR_EACH_ROOM_LAMP" main/zigbee.c | head -n 20
           idf.py build
           cd build
