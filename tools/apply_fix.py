@@ -52,9 +52,9 @@ static void radio_priority_apply(void)
 #endif
 }
 
-#define FOR_EACH_ROOM_LAMP(room, i)                    \\
+#define FOR_EACH_ROOM_LAMP(rm_, i)                     \\
     for (int i = 0; i < s_device_count; i++)           \\
-        if (s_devices[i].type == DEV_LAMP && s_devices[i].room == (room))
+        if (s_devices[i].type == DEV_LAMP && s_devices[i].room == (rm_))
 
 static void target_lamp(esp_zb_zcl_basic_cmd_t *b, esp_zb_zcl_address_mode_t *mode, int i)
 {
